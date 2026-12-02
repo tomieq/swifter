@@ -69,3 +69,26 @@ extension URLSession {
         return self.dataTask(with: hostURL.appendingPathComponent(path), completionHandler: handler)
     }
 }
+
+@Suite struct ServerListenRecoveryTests {
+    @Test func shouldKeepServingAfterListeningSocketIsInvalidated() async throws {
+        let server = HttpServer()
+        defer { stop(server) }
+        server.get["/ping"] = { _, _ in .ok(.html("pong")) }
+
+        let binding = ServerBinding.make()
+        try server.start(binding.port)
+        let firstStatus = try await URLSession.shared.httpStatus(hostURL: binding.host, path: "/ping")
+        #expect(firstStatus == 200)
+
+        server.invalidateListeningSocketForTesting()
+
+        var recovered = false
+        for _ in 0..<20 where !recovered {
+            try await Task.sleep(nanoseconds: 250_000_000)
+            recovered = (try? await URLSession.shared.httpStatus(hostURL: binding.host, path: "/ping")) == 200
+        }
+        #expect(recovered)
+        #expect(server.operating)
+    }
+}

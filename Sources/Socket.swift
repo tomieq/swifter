@@ -6,6 +6,11 @@
 //
 
 import Foundation
+#if os(Linux)
+import Glibc
+#else
+import Darwin
+#endif
 
 public enum SocketError: Error {
     case socketCreationFailed(String)
@@ -17,6 +22,7 @@ public enum SocketError: Error {
     case convertingPeerNameFailed
     case getNameInfoFailed(String)
     case acceptFailed(String)
+    case acceptRetryable(Int32, String)
     case recvFailed(String)
     case lineTooLong
     case getSockNameFailed(String)
@@ -47,6 +53,39 @@ open class Socket: @unchecked Sendable, Hashable, Equatable {
         }
         self.shutdown = true
         Socket.close(self.socketFileDescriptor)
+    }
+
+    /// Forgets this descriptor without issuing a `close(2)` syscall.
+    ///
+    /// Use this when the underlying descriptor may already have been closed by the
+    /// operating system (for example when an iOS app is suspended). Calling
+    /// `close(2)` again on a descriptor number that the kernel has since recycled
+    /// could close an unrelated file, so the descriptor is simply marked as closed.
+    public func invalidate() {
+        self.shutdown = true
+    }
+
+    /// Returns whether this descriptor still refers to an open stream socket.
+    ///
+    /// Used to decide whether a descriptor may still be `close(2)`d. `SO_ACCEPTCONN`
+    /// is not queryable via `getsockopt` on Darwin, so this checks `SO_TYPE` (which
+    /// fails with `EBADF`/`ENOTSOCK` for descriptors the OS has reclaimed) instead.
+    public func isValidSocket() -> Bool {
+        var type: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(self.socketFileDescriptor, SOL_SOCKET, SO_TYPE, &type, &length) == 0 else {
+            return false
+        }
+        #if os(Linux)
+        return type == Int32(SOCK_STREAM.rawValue)
+        #else
+        return type == SOCK_STREAM
+        #endif
+    }
+
+    /// Puts this descriptor into non-blocking mode.
+    public func setNonBlocking() {
+        _ = fcntl(self.socketFileDescriptor, F_SETFL, O_NONBLOCK)
     }
 
     /// Set send/receive timeouts (in seconds) on this socket.
