@@ -7,6 +7,11 @@
 
 import Foundation
 import Dispatch
+#if canImport(Darwin)
+import Darwin
+#elseif os(Linux)
+import Glibc
+#endif
 
 public protocol HttpServerIODelegate: AnyObject {
     func socketConnectionReceived(_ socket: SecureSocket)
@@ -35,7 +40,20 @@ open class HttpServerIO: @unchecked Sendable {
     }
 
     private var socket = Socket(socketFileDescriptor: -1)
+    /// Guards `socket` and `wakeupPipe`. The accept loop replaces the listening
+    /// socket when the OS invalidates it, so reads from other threads (`port`,
+    /// `isIPv4()`, `stop()`) must be synchronized.
+    private let listenerLock = NSLock()
+    /// Serializes `start()`/`stop()` so transitions and the accept-loop handshake
+    /// cannot corrupt each other. Recursive because `start()` calls `stop()`.
+    private let lifecycleLock = NSRecursiveLock()
+    private var wakeupPipe: WakeupPipe?
+    /// Signals when the accept loop has fully exited, so `stop()` can close the
+    /// listener without racing the loop.
+    private var listenerLoopDone: DispatchSemaphore?
     private var sockets = Set<Socket>()
+    private static let listenRecoveryAttempts = 30
+    private static let listenerPollTimeoutMilliseconds: Int32 = 1_000
 
     public enum HttpServerIOState: Int32 {
         case starting
@@ -75,11 +93,15 @@ open class HttpServerIO: @unchecked Sendable {
 
     public var port: Int {
         get throws {
+            self.listenerLock.lock()
+            defer { self.listenerLock.unlock() }
             return Int(try self.socket.port)
         }
     }
 
     public func isIPv4() throws -> Bool {
+        self.listenerLock.lock()
+        defer { self.listenerLock.unlock() }
         return try self.socket.isIPv4()
     }
 
@@ -93,33 +115,207 @@ open class HttpServerIO: @unchecked Sendable {
 
     @available(macOS 10.15, iOS 13.0, *)
     public func start(_ port: in_port_t = 8080, forceIPv4: Bool = false, priority: DispatchQoS.QoSClass = DispatchQoS.QoSClass.background) throws {
+        self.lifecycleLock.lock()
+        defer { self.lifecycleLock.unlock() }
         guard !self.operating else { return }
         let queuePriority = QueuePriority(priority)
         self.stop()
         self.state = .starting
         let address = forceIPv4 ? self.listenAddressIPv4 : self.listenAddressIPv6
-        self.socket = try Socket.tcpSocketForListen(port, forceIPv4, SOMAXCONN, address)
+        let listener = try Socket.tcpSocketForListen(port, forceIPv4, SOMAXCONN, address)
+        let wakeupPipe: WakeupPipe
+        do {
+            // A non-blocking listener plus `poll` lets the loop notice invalidation
+            // (e.g. after the app resumes from suspension) and lets `stop()` wake it
+            // deterministically instead of relying on `close(2)`.
+            listener.setNonBlocking()
+            wakeupPipe = try WakeupPipe()
+        } catch {
+            listener.close()
+            self.state = .stopped
+            throw error
+        }
+        self.listenerLock.lock()
+        self.socket = listener
+        self.wakeupPipe = wakeupPipe
+        self.listenerLock.unlock()
+        let loopDone = DispatchSemaphore(value: 0)
+        self.listenerLoopDone = loopDone
         self.state = .running
         DispatchQueue.global(qos: queuePriority.value).async { [weak self] in
-            guard let strongSelf = self else { return }
-            guard strongSelf.operating else { return }
-            while let socket = try? strongSelf.socket.acceptClientSocket() {
-                DispatchQueue.global(qos: queuePriority.value).async { [weak self] in
-                    guard let strongSelf = self else { return }
-                    guard strongSelf.operating else { return }
-                    strongSelf.queue.sync {
-                        _ = strongSelf.sockets.insert(socket)
-                    }
-                    strongSelf.metrics.notify(.connected(socketID: socket.id))
-                    strongSelf.handleConnection(socket)
-                    strongSelf.metrics.notify(.disconnected(socketID: socket.id))
-                    strongSelf.queue.sync {
-                        _ = strongSelf.sockets.remove(socket)
-                    }
+            if let strongSelf = self {
+                strongSelf.runAcceptLoop(port: port, address: address, forceIPv4: forceIPv4, queuePriority: queuePriority)
+            }
+            loopDone.signal()
+            if let strongSelf = self, strongSelf.operating {
+                strongSelf.stop()
+            }
+        }
+    }
+
+    private func runAcceptLoop(port: in_port_t, address: String?, forceIPv4: Bool, queuePriority: QueuePriority) {
+        while self.operating {
+            switch self.waitForListenerActivity() {
+            case .wakeup:
+                // Either a stop request or an external invalidation asking us to
+                // re-check the listener (e.g. after the app resumes from suspension).
+                guard self.operating else { return }
+                guard self.recheckAndRecoverListeningSocket(port: port, address: address, forceIPv4: forceIPv4) else { return }
+            case .idle:
+                guard self.operating else { return }
+                guard self.recheckAndRecoverListeningSocket(port: port, address: address, forceIPv4: forceIPv4) else { return }
+            case .invalid:
+                guard self.recoverListeningSocket(port: port, address: address, forceIPv4: forceIPv4) else { return }
+            case .connection:
+                if !self.acceptPendingConnections(queuePriority: queuePriority) {
+                    guard self.operating, self.recoverListeningSocket(port: port, address: address, forceIPv4: forceIPv4) else { return }
                 }
             }
-            strongSelf.stop()
         }
+    }
+
+    private enum ListenerActivity {
+        case connection
+        case wakeup
+        case invalid
+        case idle
+    }
+
+    private func waitForListenerActivity() -> ListenerActivity {
+        self.listenerLock.lock()
+        let listenerDescriptor = self.socket.socketFileDescriptor
+        let wakeDescriptor = self.wakeupPipe?.wakeDescriptor ?? -1
+        self.listenerLock.unlock()
+
+        var descriptors = [
+            pollfd(fd: listenerDescriptor, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: wakeDescriptor, events: Int16(POLLIN), revents: 0)
+        ]
+        let ready = descriptors.withUnsafeMutableBufferPointer { buffer -> Int32 in
+            poll(buffer.baseAddress!, nfds_t(buffer.count), Self.listenerPollTimeoutMilliseconds)
+        }
+        if ready <= 0 {
+            return .idle
+        }
+
+        if Int16(descriptors[1].revents) != 0 {
+            self.wakeupPipe?.drain()
+            return .wakeup
+        }
+
+        let listenerEvents = Int16(descriptors[0].revents)
+        if listenerEvents & Int16(POLLNVAL) != 0
+            || listenerEvents & Int16(POLLERR) != 0
+            || listenerEvents & Int16(POLLHUP) != 0 {
+            return .invalid
+        }
+        if listenerEvents & Int16(POLLIN) != 0 {
+            return .connection
+        }
+        return .idle
+    }
+
+    /// Accepts every client that is currently pending. Returns `false` when the
+    /// listening socket has become unusable and needs to be recreated.
+    private func acceptPendingConnections(queuePriority: QueuePriority) -> Bool {
+        while self.operating {
+            self.listenerLock.lock()
+            let listener = self.socket
+            self.listenerLock.unlock()
+
+            let client: Socket
+            do {
+                client = try listener.acceptClientSocket()
+            } catch let SocketError.acceptRetryable(code, _) {
+                if code == EAGAIN || code == EWOULDBLOCK || code == EINTR {
+                    // No client pending right now; go back to waiting.
+                    return true
+                }
+                // Out of descriptors / buffers: back off instead of spinning.
+                Thread.sleep(forTimeInterval: 0.05)
+                return true
+            } catch {
+                return false
+            }
+            DispatchQueue.global(qos: queuePriority.value).async { [weak self] in
+                guard let strongSelf = self else { return }
+                guard strongSelf.operating else { return }
+                strongSelf.queue.sync {
+                    _ = strongSelf.sockets.insert(client)
+                }
+                strongSelf.metrics.notify(.connected(socketID: client.id))
+                strongSelf.handleConnection(client)
+                strongSelf.metrics.notify(.disconnected(socketID: client.id))
+                strongSelf.queue.sync {
+                    _ = strongSelf.sockets.remove(client)
+                }
+            }
+        }
+        return false
+    }
+
+    private func recheckAndRecoverListeningSocket(port: in_port_t, address: String?, forceIPv4: Bool) -> Bool {
+        self.listenerLock.lock()
+        let listener = self.socket
+        self.listenerLock.unlock()
+        if listener.isValidSocket() {
+            return true
+        }
+        return self.recoverListeningSocket(port: port, address: address, forceIPv4: forceIPv4)
+    }
+
+    private func recoverListeningSocket(port: in_port_t, address: String?, forceIPv4: Bool) -> Bool {
+        self.listenerLock.lock()
+        let previous = self.socket
+        self.socket = Socket(socketFileDescriptor: -1)
+        self.listenerLock.unlock()
+
+        if previous.isValidSocket() {
+            previous.close()
+        } else {
+            // The OS may already have closed this descriptor and recycled the number;
+            // never issue `close(2)` on it again.
+            previous.invalidate()
+        }
+
+        for _ in 0..<Self.listenRecoveryAttempts {
+            guard self.operating else { return false }
+            guard let replacement = try? Socket.tcpSocketForListen(port, forceIPv4, SOMAXCONN, address) else {
+                Thread.sleep(forTimeInterval: 1)
+                continue
+            }
+            replacement.setNonBlocking()
+            self.listenerLock.lock()
+            if self.operating {
+                self.socket = replacement
+                self.listenerLock.unlock()
+                return true
+            }
+            self.listenerLock.unlock()
+            replacement.invalidate()
+            return false
+        }
+        return false
+    }
+
+    private func closeCurrentListeningSocket() {
+        self.listenerLock.lock()
+        let current = self.socket
+        self.socket = Socket(socketFileDescriptor: -1)
+        self.listenerLock.unlock()
+        if current.isValidSocket() {
+            current.close()
+        } else {
+            current.invalidate()
+        }
+    }
+
+    /// Closes the active listening descriptor and asks the accept loop to recover,
+    /// mirroring the way the OS invalidates a socket while the app is suspended.
+    /// Exposed for tests via `@testable import`.
+    func invalidateListeningSocketForTesting() {
+        self.closeCurrentListeningSocket()
+        self.wakeupPipe?.signal()
     }
 
     private final class QueuePriority: @unchecked Sendable {
@@ -131,8 +327,12 @@ open class HttpServerIO: @unchecked Sendable {
     }
 
     public func stop() {
+        self.lifecycleLock.lock()
+        defer { self.lifecycleLock.unlock() }
         guard self.operating else { return }
         self.state = .stopping
+        // Wake the accept loop so it exits promptly instead of waiting for the poll timeout.
+        self.wakeupPipe?.signal()
         self.queue.sync {
             // Shutdown connected peers because they can live in 'keep-alive' or 'websocket' loops.
             for socket in self.sockets {
@@ -140,7 +340,13 @@ open class HttpServerIO: @unchecked Sendable {
             }
             self.sockets.removeAll(keepingCapacity: true)
         }
-        self.socket.close()
+        // Wait for the accept loop to finish before touching the listener, so it is
+        // never closed from a thread that is concurrently calling `poll`/`accept` on it.
+        self.listenerLoopDone?.wait()
+        self.listenerLoopDone = nil
+        self.closeCurrentListeningSocket()
+        self.wakeupPipe?.closeDescriptors()
+        self.wakeupPipe = nil
         self.state = .stopped
     }
 

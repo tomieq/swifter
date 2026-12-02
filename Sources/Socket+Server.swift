@@ -6,6 +6,11 @@
 //
 
 import Foundation
+#if os(Linux)
+import Glibc
+#else
+import Darwin
+#endif
 
 extension Socket {
     // swiftlint:disable function_body_length
@@ -106,9 +111,22 @@ extension Socket {
         var len: socklen_t = 0
         let clientSocket = accept(self.socketFileDescriptor, &addr, &len)
         if clientSocket == -1 {
-            throw SocketError.acceptFailed(Errno.description())
+            let code = errno
+            let details = Errno.description()
+            switch code {
+            case EINTR, ECONNABORTED, EAGAIN, EMFILE, ENFILE, ENOBUFS, ENOMEM, EPROTO:
+                throw SocketError.acceptRetryable(code, details)
+            default:
+                throw SocketError.acceptFailed(details)
+            }
         }
         Socket.setNoSigPipe(clientSocket)
+        // On Darwin the accepted socket inherits the listening socket's O_NONBLOCK
+        // flag; client handling expects blocking reads, so clear it explicitly.
+        let flags = fcntl(clientSocket, F_GETFL)
+        if flags != -1, flags & O_NONBLOCK != 0 {
+            _ = fcntl(clientSocket, F_SETFL, flags & ~O_NONBLOCK)
+        }
         // Set reasonable defaults for client sockets to reduce blocking risks
         // Disable Nagle for lower latency on all platforms
         var noDelay: Int32 = 1
